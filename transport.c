@@ -9,6 +9,7 @@
 #include "sshtun.h"
 
 extern Cipher *cryptos[];
+extern MAC *macs[];
 
 Packet *
 new_packet(Conn *c)
@@ -159,11 +160,11 @@ finish_packet(Packet *p)
 	hnputl(p->nlength, p->rlength);
 	maclen = 0;
 	if(c && c->outmac != -1){
-		maclen = SHA1dlen;
+		maclen = macs[c->outmac]->len;
 		buf = emalloc9p(35000);
 		hnputl(buf, c->outseq);
 		memmove(buf + 4, p->nlength, p->rlength + 4);
-		hmac_sha1(buf, p->rlength + 8, c->outik, maclen, q, nil);
+		macs[c->outmac]->hmac(buf, p->rlength + 8, c->outik, maclen, q, nil);
 		free(buf);
 	}
 	if(c && c->encrypt != -1)
@@ -184,14 +185,15 @@ undo_packet(Packet *p)
 	Conn *c;
 	long nlength;
 	int nb;
-	uchar rmac[SHA1dlen], *buf;
+	uchar rmac[MaxHash], *buf;
 
 	c = p->c;
 	nb = 4;
 	if(c->decrypt != -1)
 		nb = cryptos[c->decrypt]->blklen;
+	/* reader stores packet_length + maclen in rlength; undo that before decrypting. */
 	if(c->inmac != -1)
-		p->rlength -= 20;
+		p->rlength -= macs[c->inmac]->len;
 	nlength = nhgetl(p->nlength);
 	if(c->decrypt != -1)
 		cryptos[c->decrypt]->decrypt(c->deccs, p->nlength + nb, p->rlength + 4 - nb);
@@ -199,9 +201,9 @@ undo_packet(Packet *p)
 		buf = emalloc9p(35000);
 		hnputl(buf, c->inseq);
 		memmove(buf + 4, p->nlength, nlength + 4);
-		hmac_sha1(buf, nlength + 8, c->inik, SHA1dlen, rmac, nil);
+		macs[c->inmac]->hmac(buf, nlength + 8, c->inik, macs[c->inmac]->len, rmac, nil);
 		free(buf);
-		if(memcmp(rmac, p->payload + nlength - 1, SHA1dlen) != 0){
+		if(memcmp(rmac, p->payload + nlength - 1, macs[c->inmac]->len) != 0){
 			fprint(2, "Received MAC verification failed: seq=%d\n", c->inseq);
 			return -1;
 		}

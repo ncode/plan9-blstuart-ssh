@@ -50,6 +50,16 @@ initaes256(Conn *c, int dir)
 }
 
 static void
+inctr(uchar *ctr)
+{
+	int i;
+
+	for(i = AESbsize - 1; i >= 0; i--)
+		if(++ctr[i] != 0)
+			break;
+}
+
+static void
 encryptaes(CipherState *cs, uchar *buf, int nbuf)
 {
 	if(cs->state.setup != 0xcafebabe || cs->state.rounds > AESmaxrounds)
@@ -66,6 +76,27 @@ decryptaes(CipherState *cs, uchar *buf, int nbuf)
 		return;
 	qlock(&aeslock);
 	aesCBCdecrypt(buf, nbuf, &cs->state);
+	qunlock(&aeslock);
+}
+
+static void
+cryptaesctr(CipherState *cs, uchar *buf, int nbuf)
+{
+	uchar stream[AESbsize];
+	int i, n;
+
+	if(cs->state.setup != 0xcafebabe || cs->state.rounds > AESmaxrounds)
+		return;
+	qlock(&aeslock);
+	while(nbuf > 0){
+		aes_encrypt(cs->state.ekey, cs->state.rounds, cs->state.ivec, stream);
+		n = nbuf < AESbsize ? nbuf : AESbsize;
+		for(i = 0; i < n; i++)
+			buf[i] ^= stream[i];
+		buf += n;
+		nbuf -= n;
+		inctr(cs->state.ivec);
+	}
 	qunlock(&aeslock);
 }
 
@@ -94,4 +125,22 @@ Cipher cipheraes256 =
 	initaes256,
 	encryptaes,
 	decryptaes,
+};
+
+Cipher cipheraes128ctr =
+{
+	"aes128-ctr",
+	AESbsize,
+	initaes128,
+	cryptaesctr,
+	cryptaesctr,
+};
+
+Cipher cipheraes256ctr =
+{
+	"aes256-ctr",
+	AESbsize,
+	initaes256,
+	cryptaesctr,
+	cryptaesctr,
 };

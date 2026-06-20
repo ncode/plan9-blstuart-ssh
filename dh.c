@@ -11,7 +11,10 @@
 #include "sshtun.h"
 
 static int dh_server(Conn *, Packet *, mpint *, int);
-static void genkeys(Conn *, uchar [], mpint *);
+static void genkeys(Conn *, uchar [], int, mpint *);
+static int rsa_verify_sha1(Conn *, uchar *, int, char *, char *, int, char *, int);
+static int rsa_verify_sha256(Conn *, uchar *, int, char *, char *, int, char *, int);
+static int rsa_verify_sha512(Conn *, uchar *, int, char *, char *, int, char *, int);
 
 /*
  * Second Oakley Group from RFC 2409
@@ -101,14 +104,14 @@ dh_init(PKA *pkas[])
 		free(buf);
 		return;
 	}
-	pkas[k++] = &rsa_pka;
-	pkas[k] = nil;
 	myrsakey.pub.ek = strtomp(p+4, nil, 16, nil);
 	if (debug > 1)
 		fprint(2, "ek=%M\n", myrsakey.pub.ek);
 	p = strstr(st, " !dk=");
 	if (p == nil) {
 		p = strstr(st, "!dk?");
+		pkas[k++] = &rsa_pka;
+		pkas[k] = nil;
 		if (p == nil || p > end) {
 			// fprint(2, "No key (dk) found\n");
 			free(buf);
@@ -120,6 +123,10 @@ dh_init(PKA *pkas[])
 	myrsakey.dk = strtomp(p+5, nil, 16, nil);
 	if (debug > 1)
 		fprint(2, "dk=%M\n", myrsakey.dk);
+	pkas[k++] = &rsa_sha2_512_pka;
+	pkas[k++] = &rsa_sha2_256_pka;
+	pkas[k++] = &rsa_pka;
+	pkas[k] = nil;
 
 initdss:
 	p = getenv("dsskey");
@@ -204,29 +211,76 @@ rsa_ks(Conn *c)
 	return ks;
 }
 
-static void
-esma_encode(uchar *h, uchar *em, int nb)
-{
-	int n, i;
-	uchar hh[SHA1dlen];
-	static uchar sha1der[] = {0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e,
-		0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14};
+static uchar sha1der[] = {
+	0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e,
+	0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14
+};
+static uchar sha256der[] = {
+	0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86,
+	0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
+	0x00, 0x04, 0x20
+};
+static uchar sha512der[] = {
+	0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86,
+	0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05,
+	0x00, 0x04, 0x40
+};
 
-	sha1(h, SHA1dlen, hh, nil);
-	n = nb - (15 + SHA1dlen) - 3;
+static uchar *
+rsader(PKA *pka, int *n)
+{
+	if(strcmp(pka->name, "rsa-sha2-256") == 0){
+		*n = sizeof(sha256der);
+		return sha256der;
+	}
+	if(strcmp(pka->name, "rsa-sha2-512") == 0){
+		*n = sizeof(sha512der);
+		return sha512der;
+	}
+	*n = sizeof(sha1der);
+	return sha1der;
+}
+
+static void
+mptobefixed(mpint *x, uchar *buf, int n)
+{
+	uchar *tmp;
+	int m;
+
+	memset(buf, 0, n);
+	tmp = emalloc9p(n);
+	m = mptobe(x, tmp, n, nil);
+	if(m > n)
+		m = n;
+	memmove(buf + n - m, tmp, m);
+	free(tmp);
+}
+
+static int
+emsa_encode(PKA *pka, uchar *m, int nm, uchar *em, int nb)
+{
+	uchar h[MaxHash], *der;
+	int derlen, i, n;
+
+	der = rsader(pka, &derlen);
+	pka->hash(m, nm, h, nil);
+	n = nb - (derlen + pka->hashlen) - 3;
+	if(n < 8)
+		return -1;
 	i = 0;
 	em[i++] = 0;
 	em[i++] = 1;
 	memset(em + i, 0xff, n);
 	i += n;
 	em[i++] = 0;
-	memmove(em + i, sha1der, sizeof(sha1der));
-	i += sizeof(sha1der);
-	memmove(em + i, hh, SHA1dlen);
+	memmove(em + i, der, derlen);
+	i += derlen;
+	memmove(em + i, h, pka->hashlen);
+	return 0;
 }
 
 static Packet *
-rsa_sign(Conn *c, uchar *m, int nm)
+rsa_sign(Conn *c, PKA *pka, uchar *m, int nm)
 {
 	AuthRpc *ar;
 	Packet *sig;
@@ -241,16 +295,22 @@ rsa_sign(Conn *c, uchar *m, int nm)
 		sstr = emalloc9p(n);
 		em = emalloc9p(n);
 		/* Compute s: RFC 3447 */
-		esma_encode(m, em, n);
+		if(emsa_encode(pka, m, nm, em, n) < 0){
+			free(sstr);
+			free(em);
+			return nil;
+		}
 		mm = betomp(em, n, nil);
 		s = mpnew(nbit);
 		mpexp(mm, myrsakey.dk, myrsakey.pub.n, s);
-		mptobe(s, sstr, n, nil);
+		mptobefixed(s, sstr, n);
 		mpfree(mm);
 		mpfree(s);
 		free(em);
 	}
 	else {
+		if(strcmp(pka->name, "ssh-rsa") != 0)
+			return nil;
 		fd = open("/mnt/factotum/rpc", ORDWR);
 		if (fd < 0)
 			return nil;
@@ -274,7 +334,7 @@ rsa_sign(Conn *c, uchar *m, int nm)
 		auth_freerpc(ar);
 	}
 	sig = new_packet(c);
-	add_string(sig, pkas[c->pkalg]->name);
+	add_string(sig, pka->name);
 	add_block(sig, sstr, n);
 	free(sstr);
 	return sig;
@@ -286,58 +346,237 @@ rsa_sign(Conn *c, uchar *m, int nm)
  * -1 - If factotum found a key, but the verification fails
  */
 static int
-rsa_verify(Conn *c, uchar *m, int nm, char *user, char *sig, int)
+rsa_verify_sig(PKA *pka, RSApub *key, uchar *m, int nm, char *sigblob, int nsigblob)
+{
+	mpint *s, *mm;
+	uchar *em, *want;
+	int n, nbit, retval;
+
+	nbit = mpsignif(key->n);
+	if(nbit < 1024 || nbit > 8192 || mpsignif(key->ek) < 2 || mpsignif(key->ek) > 64)
+		return 0;
+	n = (nbit + 7) / 8;
+	if(nsigblob <= 0 || nsigblob > n)
+		return 0;
+	em = emalloc9p(n);
+	want = emalloc9p(n);
+	if(emsa_encode(pka, m, nm, want, n) < 0){
+		free(em);
+		free(want);
+		return 0;
+	}
+	s = betomp((uchar*)sigblob, nsigblob, nil);
+	if(mpcmp(s, key->n) >= 0){
+		mpfree(s);
+		free(em);
+		free(want);
+		return 0;
+	}
+	mm = mpnew(mpsignif(key->n));
+	mpexp(s, key->ek, key->n, mm);
+	mptobefixed(mm, em, n);
+	retval = memcmp(em, want, n) == 0;
+	mpfree(s);
+	mpfree(mm);
+	free(em);
+	free(want);
+	return retval;
+}
+
+static int
+get_string_raw(uchar **qp, uchar *end, uchar **data, int *ndata)
+{
+	uchar *q;
+	ulong n;
+
+	q = *qp;
+	if(end - q < 4)
+		return -1;
+	n = nhgetl(q);
+	q += 4;
+	if(n > end - q)
+		return -1;
+	*data = q;
+	if(ndata)
+		*ndata = n;
+	*qp = q + n;
+	return 0;
+}
+
+static int
+get_mp_checked(uchar **qp, uchar *end, mpint **mp)
+{
+	uchar *data;
+	int n;
+
+	if(get_string_raw(qp, end, &data, &n) < 0)
+		return -1;
+	*mp = betomp(data, n, nil);
+	if(*mp == nil)
+		return -1;
+	return 0;
+}
+
+static int
+rsa_key_from_blob(char *blob, int nblob, RSApub *key)
+{
+	uchar *q, *end;
+	uchar *data;
+	int n;
+
+	key->ek = nil;
+	key->n = nil;
+	q = (uchar*)blob;
+	end = q + nblob;
+	if(get_string_raw(&q, end, &data, &n) < 0 || n != 7 || memcmp(data, "ssh-rsa", 7) != 0)
+		goto fail;
+	if(get_mp_checked(&q, end, &key->ek) < 0)
+		goto fail;
+	if(get_mp_checked(&q, end, &key->n) < 0)
+		goto fail;
+	if(q != end)
+		goto fail;
+	return 0;
+fail:
+	if(key->ek != nil)
+		mpfree(key->ek);
+	if(key->n != nil)
+		mpfree(key->n);
+	key->ek = nil;
+	key->n = nil;
+	return -1;
+}
+
+static char *
+field(char *line, char *name)
+{
+	char *p;
+	int n;
+
+	n = strlen(name);
+	for(p = line; *p; p++)
+		if((p == line || p[-1] == ' ' || p[-1] == '\t')
+		&& strncmp(p, name, n) == 0 && p[n] == '=')
+			return p + n + 1;
+	return nil;
+}
+
+static int
+fieldeq(char *line, char *name, char *value)
+{
+	char *p, *e;
+
+	p = field(line, name);
+	if(p == nil)
+		return 0;
+	for(e = p; *e && *e != ' ' && *e != '\t'; e++)
+		;
+	return strlen(value) == e - p && memcmp(p, value, e - p) == 0;
+}
+
+static int
+rsa_key_authorized(char *user, RSApub *key)
+{
+	char *buf, *st, *next, *p;
+	int fd, n, ok;
+	mpint *ek, *mod;
+
+	fd = open("/mnt/factotum/ctl", OREAD);
+	if(fd < 0)
+		return 0;
+	buf = emalloc9p(65536);
+	n = read(fd, buf, 65535);
+	close(fd);
+	if(n <= 0){
+		free(buf);
+		return 0;
+	}
+	buf[n] = 0;
+	ok = 0;
+	for(st = buf; *st; st = next){
+		next = strchr(st, '\n');
+		if(next != nil)
+			*next++ = 0;
+		else
+			next = st + strlen(st);
+		if(!fieldeq(st, "proto", "rsa") || !fieldeq(st, "role", "verify") || !fieldeq(st, "user", user))
+			continue;
+		p = field(st, "ek");
+		if(p == nil)
+			continue;
+		ek = strtomp(p, nil, 16, nil);
+		p = field(st, "n");
+		if(p == nil){
+			if(ek != nil)
+				mpfree(ek);
+			continue;
+		}
+		mod = strtomp(p, nil, 16, nil);
+		if(ek != nil && mod != nil && mpcmp(ek, key->ek) == 0 && mpcmp(mod, key->n) == 0)
+			ok = 1;
+		if(ek != nil)
+			mpfree(ek);
+		if(mod != nil)
+			mpfree(mod);
+		if(ok)
+			break;
+	}
+	free(buf);
+	return ok;
+}
+
+static int
+rsa_verify_alg(Conn *c, uchar *m, int nm, char *user, char *sig, int nsig, char *keyblob, int nkeyblob, PKA *pka)
 {
 	AuthRpc *ar;
-//	mpint *s, *mm;
 	char *p;
-	int fd, n, retval;
-//	int nbit;
+	int fd, n, nalg, retval;
 	uchar hh[SHA1dlen];
-//	uchar *sstr, *em;
-	char *sigblob;
+	uchar *q, *end, *data;
+	RSApub key;
 	char *buf;
 
-	sigblob = emalloc9p(512);
 	buf = emalloc9p(256);
 	if (debug)
 		fprint(2, "In rsa_verify for connection: %d\n", c->id);
-#ifdef UNDEF
-	if (rsa_exponent) {
-		nbit = mpsignif (host_modulus);
-		n = (nbit + 7) / 8;
-		em = emalloc9p(n);
-		/* Compute s: RFC 3447 */
-		esma_encode(m, em, n);
-		mm = betomp(em, n, nil);
-		s = mpnew(1024);
-		mpexp(mm, rsa_exponent, host_modulus, s);
-		sstr = emalloc9p(n);
-		mptobe(s, sstr, n, nil);
-		free(em);
-		mpfree(mm);
-		mpfree(s);
-		retval = memcmp(sig, sstr, n);
-		free(sstr);
-		free(sigblob);
+	retval = 1;
+	q = (uchar*)sig;
+	end = q + nsig;
+	if(get_string_raw(&q, end, &data, &nalg) < 0 || nalg >= 256){
 		free(buf);
-		if (retval == 0)
-			return 1;
 		return 0;
 	}
-	else {
-#endif
-		retval = 1;
+	memmove(buf, data, nalg);
+	buf[nalg] = 0;
+	if(strcmp(buf, pka->name) != 0){
+		free(buf);
+		return 0;
+	}
+	if(get_string_raw(&q, end, &data, &n) < 0 || q != end){
+		free(buf);
+		return 0;
+	}
+	if(keyblob != nil && rsa_key_from_blob(keyblob, nkeyblob, &key) == 0){
+		if(user == nil || rsa_key_authorized(user, &key))
+			retval = rsa_verify_sig(pka, &key, m, nm, (char*)data, n);
+		else
+			retval = 0;
+		mpfree(key.ek);
+		mpfree(key.n);
+		free(buf);
+		return retval;
+	}
+	if(strcmp(pka->name, "ssh-rsa") != 0){
+		free(buf);
+		return 0;
+	}
 		fd = open("/mnt/factotum/rpc", ORDWR);
 		if (fd < 0) {
 			if (debug)
 				fprint(2, "Could not open factotum RPC: %r\n");
-			free(sigblob);
 			free(buf);
 			return 0;
 		}
-		p = (char *)get_string(nil, (uchar *)sig, buf, 256, nil);
-		get_string(nil, (uchar *)p, sigblob, 512, &n);
 		sha1(m, nm, hh, nil);
 		if (user != nil)
 			p = smprint("role=verify proto=rsa user=%s", user);
@@ -346,14 +585,13 @@ rsa_verify(Conn *c, uchar *m, int nm, char *user, char *sig, int)
 		ar = auth_allocrpc(fd);
 		if (ar == nil || auth_rpc(ar, "start", p, strlen(p)) != ARok
 				|| auth_rpc(ar, "write", hh, SHA1dlen) != ARok
-				|| auth_rpc(ar, "write", sigblob, n) != ARok
+				|| auth_rpc(ar, "write", data, n) != ARok
 				|| auth_rpc(ar, "read", nil, 0) != ARok) {
 			if (debug)
 				fprint(2, "got error in factotum: %r\n");
 			auth_freerpc(ar);
 			free(p);
 			close(fd);
-			free(sigblob);
 			free(buf);
 			return 0;
 		}
@@ -362,15 +600,29 @@ rsa_verify(Conn *c, uchar *m, int nm, char *user, char *sig, int)
 		if (strstr(ar->ibuf, "does not verify"))
 			retval = -1;
 		if (ar != nil)
-			auth_freerpc(ar);
+		auth_freerpc(ar);
 		free(p);
 		close(fd);
-		free(sigblob);
 		free(buf);
 		return retval;
-#ifdef UNDEF
-	}
-#endif
+}
+
+static int
+rsa_verify_sha1(Conn *c, uchar *m, int nm, char *user, char *sig, int nsig, char *keyblob, int nkeyblob)
+{
+	return rsa_verify_alg(c, m, nm, user, sig, nsig, keyblob, nkeyblob, &rsa_pka);
+}
+
+static int
+rsa_verify_sha256(Conn *c, uchar *m, int nm, char *user, char *sig, int nsig, char *keyblob, int nkeyblob)
+{
+	return rsa_verify_alg(c, m, nm, user, sig, nsig, keyblob, nkeyblob, &rsa_sha2_256_pka);
+}
+
+static int
+rsa_verify_sha512(Conn *c, uchar *m, int nm, char *user, char *sig, int nsig, char *keyblob, int nkeyblob)
+{
+	return rsa_verify_alg(c, m, nm, user, sig, nsig, keyblob, nkeyblob, &rsa_sha2_512_pka);
 }
 
 static Packet *
@@ -390,7 +642,7 @@ dss_ks(Conn *c)
 }
 
 static Packet *
-dss_sign(Conn *c, uchar *m, int nm)
+dss_sign(Conn *c, PKA *pka, uchar *m, int nm)
 {
 	AuthRpc *ar;
 	DSAsig *s;
@@ -401,7 +653,7 @@ dss_sign(Conn *c, uchar *m, int nm)
 
 	sha1(m, nm, sstr, nil);
 	sig = new_packet(c);
-	add_string(sig, pkas[c->pkalg]->name);
+	add_string(sig, pka->name);
 	if (mydsskey.secret) {
 		mm = betomp(sstr, SHA1dlen, nil);
 		s = dsasign(&mydsskey, mm);
@@ -433,7 +685,7 @@ dss_sign(Conn *c, uchar *m, int nm)
 }
 
 static int
-dss_verify(Conn *c, uchar *m, int nm, char *user, char *sig, int nsig)
+dss_verify(Conn *c, uchar *m, int nm, char *user, char *sig, int nsig, char *, int)
 {
 	if (debug)
 		fprint(2, "In dss_verify for connection: %d\n", c->id);
@@ -463,10 +715,11 @@ dh_server(Conn *c, Packet *pack1, mpint *grp, int nbit)
 {
 	Packet *pack2, *ks, *sig;
 	mpint *y, *e, *f, *k;
-	int n;
-	uchar h[SHA1dlen];
+	int hlen, n;
+	uchar h[MaxHash];
 
 	qlock(&c->l);
+	hlen = kexes[c->kexalg]->hashlen;
 	f = mpnew(nbit);
 	k = mpnew(nbit);
 	/* Compute f: RFC4253 */
@@ -512,12 +765,13 @@ dh_server(Conn *c, Packet *pack1, mpint *grp, int nbit)
 	add_mp(pack2, e);
 	add_mp(pack2, f);
 	add_mp(pack2, k);
-	sha1(pack2->payload, pack2->rlength - 1, h, nil);
+	kexes[c->kexalg]->hash(pack2->payload, pack2->rlength - 1, h, nil);
 	if (c->got_sessid == 0) {
-		memmove(c->sessid, h, SHA1dlen);
+		memmove(c->sessid, h, hlen);
+		c->sessid_len = hlen;
 		c->got_sessid = 1;
 	}
-	sig = pkas[c->pkalg]->sign(c, h, SHA1dlen);
+	sig = pkas[c->pkalg]->sign(c, pkas[c->pkalg], h, hlen);
 	if (sig == nil) {
 		fprint(2, "Failed to generate signature\n");
 		mpfree(f);
@@ -546,7 +800,7 @@ dh_server(Conn *c, Packet *pack1, mpint *grp, int nbit)
 	}
 	iowrite(c->dio, c->datafd, pack2->nlength, n);
 
-	genkeys(c, h, k);
+	genkeys(c, h, hlen, k);
 
 	/* Send SSH_MSG_NEWKEYS */
 	init_packet(pack2);
@@ -597,10 +851,11 @@ dh_client12(Conn *c, Packet *p)
 	mpint *f, *k;
 	char *newkey, *r, *home;
 	uchar *q;
-	int n, fd, retval;
-	uchar h[SHA1dlen];
+	int hlen, n, fd, retval;
+	uchar h[MaxHash];
 	char buf[10];
 
+	hlen = kexes[c->kexalg]->hashlen;
 	ks = new_packet(c);
 	sig = new_packet(c);
 	pack2 = new_packet(c);
@@ -631,10 +886,11 @@ dh_client12(Conn *c, Packet *p)
 	add_mp(pack2, c->e);
 	add_mp(pack2, f);
 	add_mp(pack2, k);
-	sha1(pack2->payload, pack2->rlength - 1, h, nil);
+	kexes[c->kexalg]->hash(pack2->payload, pack2->rlength - 1, h, nil);
 	mpfree(f);
 	if (c->got_sessid == 0) {
-		memmove(c->sessid, h, SHA1dlen);
+		memmove(c->sessid, h, hlen);
+		c->sessid_len = hlen;
 		c->got_sessid = 1;
 	}
 	if (debug)
@@ -718,7 +974,7 @@ dh_client12(Conn *c, Packet *p)
 	if (keymbox.msg)
 		free(keymbox.msg);
 	keymbox.msg = nil;
-	n = pkas[c->pkalg]->verify(c, h, SHA1dlen, nil, (char *)sig->payload, sig->rlength);
+	n = pkas[c->pkalg]->verify(c, h, hlen, nil, (char *)sig->payload, sig->rlength, (char *)ks->payload, ks->rlength - 1);
 	newkey = smprint("delkey proto=rsa role=verify sys=%s", c->remote);
 	fd = open("/mnt/factotum/ctl", OWRITE);
 	if (fd >= 0) {
@@ -743,7 +999,7 @@ dh_client12(Conn *c, Packet *p)
 	}
 	nbsendul(keymbox.mchan, 1);
 	if (retval == 0)
-		genkeys(c, h, k);
+		genkeys(c, h, hlen, k);
 	mpfree(k);
 	free(ks);
 	free(sig);
@@ -781,113 +1037,67 @@ dh_client142(Conn *, Packet *)
 }
 
 static void
-genkeys(Conn *c, uchar h[], mpint *k)
+derivekey(Conn *c, mpint *k, uchar h[], int hlen, char letter, uchar *out, int nout)
 {
-	Packet *pack2;
-	char buf[82], *bp, *be;
+	Packet *p;
+	uchar digest[MaxHash];
+	int m, n;
+
+	p = new_packet(c);
+	n = 0;
+	init_packet(p);
+	add_mp(p, k);
+	add_packet(p, h, hlen);
+	add_byte(p, letter);
+	add_packet(p, c->sessid, c->sessid_len);
+	kexes[c->kexalg]->hash(p->payload, p->rlength - 1, digest, nil);
+	m = hlen;
+	if(m > nout - n)
+		m = nout - n;
+	memmove(out + n, digest, m);
+	n += m;
+	while(n < nout){
+		init_packet(p);
+		add_mp(p, k);
+		add_packet(p, h, hlen);
+		add_packet(p, out, n);
+		kexes[c->kexalg]->hash(p->payload, p->rlength - 1, digest, nil);
+		m = hlen;
+		if(m > nout - n)
+			m = nout - n;
+		memmove(out + n, digest, m);
+		n += m;
+	}
+	free(p);
+}
+
+static void
+genkeys(Conn *c, uchar h[], int hlen, mpint *k)
+{
+	char buf[2*MaxHash + 1], *bp, *be;
 	int n;
 
-	pack2 = new_packet(c);
-	/* Compute 40 bytes (320 bits) of keys: each alg can use what it needs */
-	/* Client to server IV */
+	derivekey(c, k, h, hlen, 'A', c->nc2siv, MaxHash);
+	derivekey(c, k, h, hlen, 'B', c->ns2civ, MaxHash);
+	derivekey(c, k, h, hlen, 'C', c->nc2sek, MaxHash);
+	derivekey(c, k, h, hlen, 'D', c->ns2cek, MaxHash);
+	derivekey(c, k, h, hlen, 'E', c->nc2sik, MaxHash);
+	derivekey(c, k, h, hlen, 'F', c->ns2cik, MaxHash);
 	if (debug > 1) {
-		fprint(2, "k=%M\nh=", k);
-		for (n = 0; n < SHA1dlen; ++n) fprint(2, "%02ux", h[n]);
-		fprint(2, "\nsessid=");
-		for (n = 0; n < SHA1dlen; ++n) fprint(2, "%02ux", c->sessid[n]);
-		fprint(2, "\n");
-	}
-	init_packet(pack2);
-	add_mp(pack2, k);
-	add_packet(pack2, h, SHA1dlen);
-	add_byte(pack2, 'A');
-	add_packet(pack2, c->sessid, SHA1dlen);
-	sha1(pack2->payload, pack2->rlength - 1, c->nc2siv, nil);
-	init_packet(pack2);
-	add_mp(pack2, k);
-	add_packet(pack2, h, SHA1dlen);
-	add_packet(pack2, c->nc2siv, SHA1dlen);
-	sha1(pack2->payload, pack2->rlength - 1, c->nc2siv + SHA1dlen, nil);
-	/* Server to client IV */
-	init_packet(pack2);
-	add_mp(pack2, k);
-	add_packet(pack2, h, SHA1dlen);
-	add_byte(pack2, 'B');
-	add_packet(pack2, c->sessid, SHA1dlen);
-	sha1(pack2->payload, pack2->rlength - 1, c->ns2civ, nil);
-	init_packet(pack2);
-	add_mp(pack2, k);
-	add_packet(pack2, h, SHA1dlen);
-	add_packet(pack2, c->ns2civ, SHA1dlen);
-	sha1(pack2->payload, pack2->rlength - 1, c->ns2civ + SHA1dlen, nil);
-	/* Client to server encryption key */
-	init_packet(pack2);
-	add_mp(pack2, k);
-	add_packet(pack2, h, SHA1dlen);
-	add_byte(pack2, 'C');
-	add_packet(pack2, c->sessid, SHA1dlen);
-	sha1(pack2->payload, pack2->rlength - 1, c->nc2sek, nil);
-	init_packet(pack2);
-	add_mp(pack2, k);
-	add_packet(pack2, h, SHA1dlen);
-	add_packet(pack2, c->nc2sek, SHA1dlen);
-	sha1(pack2->payload, pack2->rlength - 1, c->nc2sek + SHA1dlen, nil);
-	/* Server to client encryption key */
-	init_packet(pack2);
-	add_mp(pack2, k);
-	add_packet(pack2, h, SHA1dlen);
-	add_byte(pack2, 'D');
-	add_packet(pack2, c->sessid, SHA1dlen);
-	sha1(pack2->payload, pack2->rlength - 1, c->ns2cek, nil);
-	init_packet(pack2);
-	add_mp(pack2, k);
-	add_packet(pack2, h, SHA1dlen);
-	add_packet(pack2, c->ns2cek, SHA1dlen);
-	sha1(pack2->payload, pack2->rlength - 1, c->ns2cek + SHA1dlen, nil);
-	/* Client to server integrity key */
-	init_packet(pack2);
-	add_mp(pack2, k);
-	add_packet(pack2, h, SHA1dlen);
-	add_byte(pack2, 'E');
-	add_packet(pack2, c->sessid, SHA1dlen);
-	sha1(pack2->payload, pack2->rlength - 1, c->nc2sik, nil);
-	init_packet(pack2);
-	add_mp(pack2, k);
-	add_packet(pack2, h, SHA1dlen);
-	add_packet(pack2, c->nc2sik, SHA1dlen);
-	sha1(pack2->payload, pack2->rlength - 1, c->nc2sik + SHA1dlen, nil);
-	/* Server to client integrity key */
-	init_packet(pack2);
-	add_mp(pack2, k);
-	add_packet(pack2, h, SHA1dlen);
-	add_byte(pack2, 'F');
-	add_packet(pack2, c->sessid, SHA1dlen);
-	sha1(pack2->payload, pack2->rlength - 1, c->ns2cik, nil);
-	init_packet(pack2);
-	add_mp(pack2, k);
-	add_packet(pack2, h, SHA1dlen);
-	add_packet(pack2, c->ns2cik, SHA1dlen);
-	sha1(pack2->payload, pack2->rlength - 1, c->ns2cik + SHA1dlen, nil);
-	if (debug > 1) {
-		be = buf + 82;
+		be = buf + sizeof(buf);
 		fprint(2, "Client to server IV:\n");
-		for (n = 0, bp = buf; n < SHA1dlen*2; ++n) bp = seprint(bp, be, "%02x", c->nc2siv[n]);
+		for (n = 0, bp = buf; n < hlen; ++n) bp = seprint(bp, be, "%02x", c->nc2siv[n]);
 		fprint(2, "%s\n", buf);
 		fprint(2, "Server to client IV:\n");
-		for (n = 0, bp = buf; n < SHA1dlen*2; ++n) bp = seprint(bp, be, "%02x", c->ns2civ[n]);
-		fprint(2, "%s\n", buf);
-		fprint(2, "Client to server EK:\n");
-		for (n = 0, bp = buf; n < SHA1dlen*2; ++n) bp = seprint(bp, be, "%02x", c->nc2sek[n]);
-		fprint(2, "%s\n", buf);
-		fprint(2, "Server to client EK:\n");
-		for (n = 0, bp = buf; n < SHA1dlen*2; ++n) bp = seprint(bp, be, "%02x", c->ns2cek[n]);
+		for (n = 0, bp = buf; n < hlen; ++n) bp = seprint(bp, be, "%02x", c->ns2civ[n]);
 		fprint(2, "%s\n", buf);
 	}
-	free(pack2);
 }
 
 Kex dh1sha1 = {
 	"diffie-hellman-group1-sha1",
+	SHA1dlen,
+	sha1,
 	dh_server1,
 	dh_client11,
 	dh_client12
@@ -895,6 +1105,17 @@ Kex dh1sha1 = {
 
 Kex dh14sha1 = {
 	"diffie-hellman-group14-sha1",
+	SHA1dlen,
+	sha1,
+	dh_server14,
+	dh_client141,
+	dh_client142
+};
+
+Kex dh14sha256 = {
+	"diffie-hellman-group14-sha256",
+	SHA2_256dlen,
+	sha2_256,
 	dh_server14,
 	dh_client141,
 	dh_client142
@@ -902,13 +1123,35 @@ Kex dh14sha1 = {
 
 PKA rsa_pka = {
 	"ssh-rsa",
+	SHA1dlen,
+	sha1,
 	rsa_ks,
 	rsa_sign,
-	rsa_verify
+	rsa_verify_sha1
+};
+
+PKA rsa_sha2_256_pka = {
+	"rsa-sha2-256",
+	SHA2_256dlen,
+	sha2_256,
+	rsa_ks,
+	rsa_sign,
+	rsa_verify_sha256
+};
+
+PKA rsa_sha2_512_pka = {
+	"rsa-sha2-512",
+	SHA2_512dlen,
+	sha2_512,
+	rsa_ks,
+	rsa_sign,
+	rsa_verify_sha512
 };
 
 PKA dss_pka = {
 	"ssh-dss",
+	SHA1dlen,
+	sha1,
 	dss_ks,
 	dss_sign,
 	dss_verify

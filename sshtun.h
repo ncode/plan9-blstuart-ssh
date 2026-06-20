@@ -37,6 +37,7 @@ enum		/* SSH2 Protocol Packet Types */
 	SSH_MSG_DEBUG,
 	SSH_MSG_SERVICE_REQUEST,
 	SSH_MSG_SERVICE_ACCEPT,
+	SSH_MSG_EXT_INFO = 7,
 
 	SSH_MSG_KEXINIT = 20,
 	SSH_MSG_NEWKEYS,
@@ -128,9 +129,14 @@ typedef struct Cipher Cipher;
 typedef struct CipherState CipherState;
 typedef struct Kex Kex;
 typedef struct PKA PKA;
+typedef struct MAC MAC;
 typedef struct MBox MBox;
 
 #pragma incomplete CipherState
+
+enum {
+	MaxHash = SHA2_512dlen,
+};
 
 struct Plist {
 	Packet *pack;
@@ -176,11 +182,12 @@ struct Conn {
 	File *dir, *clonefile, *ctlfile, *datafile, *listenfile, *localfile, *remotefile, *statusfile;
 	Packet *skexinit, *rkexinit;
 	mpint *x, *e;
-	int got_sessid;
-	uchar sessid[SHA1dlen];
-	uchar c2siv[SHA1dlen*2], nc2siv[SHA1dlen*2], s2civ[SHA1dlen*2], ns2civ[SHA1dlen*2];
-	uchar c2sek[SHA1dlen*2], nc2sek[SHA1dlen*2], s2cek[SHA1dlen*2], ns2cek[SHA1dlen*2];
-	uchar c2sik[SHA1dlen*2], nc2sik[SHA1dlen*2], s2cik[SHA1dlen*2], ns2cik[SHA1dlen*2];
+	int got_sessid, sessid_len;
+	int extinfo;
+	uchar sessid[MaxHash];
+	uchar c2siv[MaxHash], nc2siv[MaxHash], s2civ[MaxHash], ns2civ[MaxHash];
+	uchar c2sek[MaxHash], nc2sek[MaxHash], s2cek[MaxHash], ns2cek[MaxHash];
+	uchar c2sik[MaxHash], nc2sik[MaxHash], s2cik[MaxHash], ns2cik[MaxHash];
 	char *otherid;
 	uchar *inik, *outik;
 	CipherState *s2ccs, *c2scs;
@@ -208,6 +215,8 @@ struct Cipher
 struct Kex
 {
 	char *name;
+	int hashlen;
+	DigestState *(*hash)(uchar*, ulong, uchar*, DigestState*);
 	int (*serverkex)(Conn *, Packet *);
 	int (*clientkex1)(Conn *, Packet *);
 	int (*clientkex2)(Conn *, Packet *);
@@ -216,9 +225,18 @@ struct Kex
 struct PKA
 {
 	char *name;
+	int hashlen;
+	DigestState *(*hash)(uchar*, ulong, uchar*, DigestState*);
 	Packet *(*ks)(Conn *);
-	Packet *(*sign)(Conn *, uchar *, int);
-	int (*verify)(Conn *, uchar *, int, char *, char *, int);
+	Packet *(*sign)(Conn *, PKA *, uchar *, int);
+	int (*verify)(Conn *, uchar *, int, char *, char *, int, char *, int);
+};
+
+struct MAC
+{
+	char *name;
+	int len;
+	DigestState *(*hmac)(uchar*, ulong, uchar*, ulong, uchar*, DigestState*);
 };
 
 struct MBox
@@ -230,9 +248,10 @@ struct MBox
 
 extern int debug;
 extern Cipher cipherblowfish, cipher3des, cipherrc4;
-extern Cipher cipheraes128, cipheraes192, cipheraes256;
-extern Kex dh1sha1, dh14sha1;
-extern PKA rsa_pka, dss_pka, *pkas[];
+extern Cipher cipheraes128, cipheraes192, cipheraes256, cipheraes128ctr, cipheraes256ctr;
+extern Kex dh1sha1, dh14sha1, dh14sha256, *kexes[];
+extern PKA rsa_pka, rsa_sha2_256_pka, rsa_sha2_512_pka, dss_pka, *pkas[];
+extern MAC macsha1, macsha256, *macs[];
 extern sshkeychan[];
 extern MBox keymbox;
 

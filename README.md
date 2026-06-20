@@ -20,6 +20,11 @@ does not add one.
   install a new namespace.
 - Adds OpenSSH-compatible `exit-status` reporting.
 - Sends `exit-status` and channel close in order through `exit-status-close`.
+- Adds enough modern SSHv2 algorithms for stock OpenSSH RSA-key login:
+  `diffie-hellman-group14-sha256`, `rsa-sha2-512`, `rsa-sha2-256`,
+  `aes128-ctr`, `aes256-ctr`, `hmac-sha2-256`, and RFC 8308
+  `server-sig-algs`.
+- Keeps legacy Plan 9-compatible algorithms available for regression tests.
 - Keeps a standalone `mkfile` that builds from a clean directory with `mk all`.
 
 ## Build On Plan 9
@@ -75,17 +80,22 @@ cputype=amd64 objtype=amd64 user=glenda aux/listen1 -t ssh!*!22 aux/sshsession -
 
 ## OpenSSH Client
 
-Modern OpenSSH disables the old algorithms this implementation supports. Use
-the compatibility flags explicitly:
+With the current fork, stock OpenSSH can log in with the lab RSA key:
+
+```sh
+ssh -i ~/.ssh/facts_lab_rsa glenda@PLAN9_IP
+```
+
+For legacy regression testing, force the old algorithm set explicitly:
 
 ```sh
 ssh \
   -i ~/.ssh/facts_lab_rsa \
-  -o HostkeyAlgorithms=+ssh-rsa \
-  -o PubkeyAcceptedAlgorithms=+ssh-rsa \
-  -o KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group1-sha1 \
-  -o Ciphers=+aes128-cbc,aes256-cbc,3des-cbc \
-  -o MACs=+hmac-sha1 \
+  -o HostkeyAlgorithms=ssh-rsa \
+  -o PubkeyAcceptedAlgorithms=ssh-rsa \
+  -o KexAlgorithms=diffie-hellman-group14-sha1 \
+  -o Ciphers=aes128-cbc \
+  -o MACs=hmac-sha1 \
   glenda@PLAN9_IP
 ```
 
@@ -122,9 +132,42 @@ or use `examples/plan9-ensure-ssh.expect` from `nlab`.
 Expected checks from `nlab`:
 
 ```sh
-facts-lab ssh plan9 'echo ok'
-facts-lab ssh plan9 'exit 7'; echo $?
+ip=192.168.122.163
+ssh -i /root/.ssh/facts_lab_rsa \
+  -o StrictHostKeyChecking=no \
+  -o UserKnownHostsFile=/dev/null \
+  glenda@$ip 'echo stock-ok'
+
+ssh -tt -i /root/.ssh/facts_lab_rsa \
+  -o StrictHostKeyChecking=no \
+  -o UserKnownHostsFile=/dev/null \
+  glenda@$ip
 ```
 
-The second command should print exit status `7` on the host.
+The interactive command should land at a Plan 9 prompt such as `cpu%`.
 
+The legacy path should also remain available:
+
+```sh
+ssh -i /root/.ssh/facts_lab_rsa \
+  -o StrictHostKeyChecking=no \
+  -o UserKnownHostsFile=/dev/null \
+  -o HostkeyAlgorithms=ssh-rsa \
+  -o PubkeyAcceptedAlgorithms=ssh-rsa \
+  -o KexAlgorithms=diffie-hellman-group14-sha1 \
+  -o Ciphers=aes128-cbc \
+  -o MACs=hmac-sha1 \
+  glenda@$ip 'echo legacy-ok'
+```
+
+Exit status propagation should also work:
+
+```sh
+ssh -i /root/.ssh/facts_lab_rsa \
+  -o StrictHostKeyChecking=no \
+  -o UserKnownHostsFile=/dev/null \
+  glenda@$ip 'exit 7'
+echo $?
+```
+
+The final command should print `7`.

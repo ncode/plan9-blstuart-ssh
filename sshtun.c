@@ -29,6 +29,7 @@ Conn *alloc_conn(void);
 SSHChan *alloc_chan(Conn *);
 int dohandshake(Conn *, char *);
 void send_kexinit(Conn *);
+void send_ext_info(Conn *);
 void reader(void *);
 int validatekex(Conn *, Packet *);
 int validatekexs(Packet *);
@@ -48,6 +49,8 @@ Srv sshtunsrv = {
 };
 
 Cipher *cryptos[] = {
+	&cipheraes128ctr,
+	&cipheraes256ctr,
 	&cipheraes128,
 	&cipheraes192,
 	&cipheraes256,
@@ -57,14 +60,28 @@ Cipher *cryptos[] = {
 };
 
 Kex *kexes[] = {
+	&dh14sha256,
 	&dh1sha1,
 	&dh14sha1,
 };
 
-PKA *pkas[3];
+PKA *pkas[5];
 
-char *macnames[] = {
+MAC macsha1 = {
 	"hmac-sha1",
+	SHA1dlen,
+	hmac_sha1,
+};
+
+MAC macsha256 = {
+	"hmac-sha2-256",
+	SHA2_256dlen,
+	hmac_sha2_256,
+};
+
+MAC *macs[] = {
+	&macsha256,
+	&macsha1,
 };
 
 char *st_names[] = {
@@ -871,9 +888,11 @@ writectl(void *a)
 			fprint(c->ctlfd, "connect %s %s", toks[1], ntok > 3 ? toks[2] : "");
 			c->role = Client;
 			/* Override the PKA list; we can take any in */
-			pkas[0] = &rsa_pka;
-			pkas[1] = &dss_pka;
-			pkas[2] = nil;
+			pkas[0] = &rsa_sha2_512_pka;
+			pkas[1] = &rsa_sha2_256_pka;
+			pkas[2] = &rsa_pka;
+			pkas[3] = &dss_pka;
+			pkas[4] = nil;
 			q = estrdup9p(buf2);
 			if (dohandshake(c, q) < 0) {
 				r->aux = 0;
@@ -1696,6 +1715,8 @@ send_kexinit(Conn *c)
 	p = seprint(buf, e, "%s", kexes[0]->name);
 	for (i = 1; i < nelem(kexes); ++i)
 		p = seprint(p, e, ",%s", kexes[i]->name);
+	if(c->role == Server)
+		seprint(p, e, ",ext-info-s");
 	if (debug)
 		fprint(2, "Sent KEX algs: %s\n", buf);
 	add_string(c->skexinit, buf);		/* Key exchange */
@@ -1716,9 +1737,9 @@ send_kexinit(Conn *c)
 		fprint(2, "Sent crypto algs: %s\n", buf);
 	add_string(c->skexinit, buf);		/* c->s crypto */
 	add_string(c->skexinit, buf);		/* s->c crypto */
-	p = seprint(buf, e, "%s", macnames[0]);
-	for (i = 1; i < nelem(macnames); ++i)
-		p = seprint(p, e, ",%s", macnames[i]);
+	p = seprint(buf, e, "%s", macs[0]->name);
+	for (i = 1; i < nelem(macs); ++i)
+		p = seprint(p, e, ",%s", macs[i]->name);
 	if (debug)
 		fprint(2, "Sent MAC algs: %s\n", buf);
 	add_string(c->skexinit, buf);		/* c->s mac */
@@ -1735,6 +1756,31 @@ send_kexinit(Conn *c)
 	if (c->dio && c->datafd >= 0)
 		iowrite(c->dio, c->datafd, ptmp->nlength, msglen);
 	free(ptmp);
+	free(buf);
+}
+
+void
+send_ext_info(Conn *c)
+{
+	Packet *p;
+	char *buf, *bp, *e;
+	int i, n;
+
+	if(!c->extinfo || pkas[0] == nil)
+		return;
+	buf = emalloc9p(256);
+	e = buf + 255;
+	bp = seprint(buf, e, "%s", pkas[0]->name);
+	for(i = 1; i < nelem(pkas) && pkas[i] != nil; ++i)
+		bp = seprint(bp, e, ",%s", pkas[i]->name);
+	p = new_packet(c);
+	add_byte(p, SSH_MSG_EXT_INFO);
+	add_uint32(p, 1);
+	add_string(p, "server-sig-algs");
+	add_string(p, buf);
+	n = finish_packet(p);
+	iowrite(c->rio, c->datafd, p->nlength, n);
+	free(p);
 	free(buf);
 }
 
@@ -1780,9 +1826,14 @@ reader(void *a)
 				fprint(2, "Absurd packet length: %ld, unrecoverable decrypt failure\n", p->rlength);
 			goto bail;
 		}
+		if (c->inmac != -1 && p->rlength + macs[c->inmac]->len > sizeof p->payload) {
+			if (debug)
+				fprint(2, "Packet plus MAC too large: %ld + %d\n", p->rlength, macs[c->inmac]->len);
+			goto bail;
+		}
 		np = ioreadn(c->rio, c->datafd, p->nlength+nb, p->rlength + 4 - nb);
 		if (c->inmac != -1)
-			nm = ioreadn(c->rio, c->datafd, p->nlength + p->rlength + 4, 20);
+			nm = ioreadn(c->rio, c->datafd, p->nlength + p->rlength + 4, macs[c->inmac]->len);
 		n = nl + np + nm;
 		if (debug) {
 			fprint(2, "got message of %d bytes %d padding", n, p->pad_len);
@@ -1795,7 +1846,7 @@ reader(void *a)
 			}
 			fprint(2, ": first byte: %d\n", p->payload[0]);
 		}
-		if (np != p->rlength + 4 - nb || c->inmac != -1 && nm != 20) {
+		if (np != p->rlength + 4 - nb || c->inmac != -1 && nm != macs[c->inmac]->len) {
 			if (debug)
 				fprint(2, "Got EOF/error on connection read: %d %d %r\n", np, nm);
 			goto bail;
@@ -1844,12 +1895,12 @@ reader(void *a)
 				 * otherwise wait for authentication
 				 */
 				i = c->encrypt;
-				memmove(c->c2siv, c->nc2siv, SHA1dlen*2);
-				memmove(c->s2civ, c->ns2civ, SHA1dlen*2);
-				memmove(c->c2sek, c->nc2sek, SHA1dlen*2);
-				memmove(c->s2cek, c->ns2cek, SHA1dlen*2);
-				memmove(c->c2sik, c->nc2sik, SHA1dlen*2);
-				memmove(c->s2cik, c->ns2cik, SHA1dlen*2);
+				memmove(c->c2siv, c->nc2siv, MaxHash);
+				memmove(c->s2civ, c->ns2civ, MaxHash);
+				memmove(c->c2sek, c->nc2sek, MaxHash);
+				memmove(c->s2cek, c->ns2cek, MaxHash);
+				memmove(c->c2sik, c->nc2sik, MaxHash);
+				memmove(c->s2cik, c->ns2cik, MaxHash);
 				c->cscrypt = c->ncscrypt;
 				c->sccrypt = c->nsccrypt;
 				c->csmac = c->ncsmac;
@@ -1886,6 +1937,8 @@ reader(void *a)
 					rwakeup(&c->r);
 				}
 				qunlock(&c->l);
+				if (c->role == Server)
+					send_ext_info(c);
 				break;
 			case SSH_MSG_KEXDH_INIT:
 				kexes[c->kexalg]->serverkex(c, p);
@@ -2258,6 +2311,10 @@ validatekexs(Packet *p)
 	if (debug)
 		fprint(2, "Received KEX algs: %s\n", buf);
 	n = gettokens(buf, toks, 128, ",");
+	p->c->extinfo = 0;
+	for (i = 0; i < n; ++i)
+		if (strcmp(toks[i], "ext-info-c") == 0)
+			p->c->extinfo = 1;
 	for (i = 0; i < n; ++i)
 		for (j = 0; j < nelem(kexes); ++j)
 			if (strcmp(toks[i], kexes[j]->name) == 0)
@@ -2307,8 +2364,8 @@ foundc2:
 		fprint(2, "Received C2S MAC algs: %s\n", buf);
 	n = gettokens(buf, toks, 128, ",");
 	for (i = 0; i < n; ++i)
-		for (j = 0; j < nelem(macnames); ++j)
-			if (strcmp(toks[i], macnames[j]) == 0)
+		for (j = 0; j < nelem(macs); ++j)
+			if (strcmp(toks[i], macs[j]->name) == 0)
 				goto foundm1;
 	free(buf);
 	return -1;
@@ -2319,8 +2376,8 @@ foundm1:
 		fprint(2, "Received S2C MAC algs: %s\n", buf);
 	n = gettokens(buf, toks, 128, ",");
 	for (i = 0; i < n; ++i)
-		for (j = 0; j < nelem(macnames); ++j)
-			if (strcmp(toks[i], macnames[j]) == 0)
+		for (j = 0; j < nelem(macs); ++j)
+			if (strcmp(toks[i], macs[j]->name) == 0)
 				goto foundm2;
 	free(buf);
 	return -1;
@@ -2388,9 +2445,9 @@ foundc2:
 	p->c->nsccrypt = j;
 	q = get_string(p, q, buf, 1024, nil);
 	n = gettokens(buf, toks, 128, ",");
-	for (j = 0; j < nelem(macnames); ++j)
+	for (j = 0; j < nelem(macs); ++j)
 		for (i = 0; i < n; ++i)
-			if (strcmp(toks[i], macnames[j]) == 0)
+			if (strcmp(toks[i], macs[j]->name) == 0)
 				goto foundm1;
 	free(buf);
 	return -1;
@@ -2398,9 +2455,9 @@ foundm1:
 	p->c->ncsmac = j;
 	q = get_string(p, q, buf, 1024, nil);
 	n = gettokens(buf, toks, 128, ",");
-	for (j = 0; j < nelem(macnames); ++j)
+	for (j = 0; j < nelem(macs); ++j)
 		for (i = 0; i < n; ++i)
-			if (strcmp(toks[i], macnames[j]) == 0)
+			if (strcmp(toks[i], macs[j]->name) == 0)
 				goto foundm2;
 	free(buf);
 	return -1;
@@ -2463,6 +2520,34 @@ mkcap(char *from, char *to)
 	return cap;
 }
 
+static uchar *
+get_block_alloc(Packet *p, uchar *q, char **s, int *len)
+{
+	uchar *end;
+	ulong n;
+
+	end = p->payload + p->rlength - 1;	/* exclusive; rlength includes payload[-1] */
+	if(q == nil || q < p->payload || q > end || end - q < 4)
+		return nil;
+	n = nhgetl(q);
+	q += 4;
+	if(n > end - q || n > 8192)
+		return nil;
+	*s = emalloc9p(n + 1);
+	memmove(*s, q, n);
+	(*s)[n] = 0;
+	*len = n;
+	return q + n;
+}
+
+static void
+add_userauth_failure(Packet *p)
+{
+	add_byte(p, SSH_MSG_USERAUTH_FAILURE);
+	add_string(p, "password,publickey");
+	add_byte(p, 0);
+}
+
 int
 auth_req(Packet *p, Conn *c)
 {
@@ -2481,8 +2566,8 @@ auth_req(Packet *p, Conn *c)
 	user = emalloc9p(128);
 	pw = emalloc9p(128);
 	alg = emalloc9p(128);
-	blob = emalloc9p(512);
-	sig = emalloc9p(512);
+	blob = nil;
+	sig = nil;
 	path = emalloc9p(128);
 	retval = 0;
 	q = get_string(p, p->payload + 1, user, 128, nil);
@@ -2506,35 +2591,36 @@ auth_req(Packet *p, Conn *c)
 		if (*q == 0) {
 			/* Should really check to see if this user can be authed this way */
 			q = get_string(p, q+1, alg, 128, nil);
-			get_string(p, q, blob, 512, &nblob);
-			for (n = 0; n < nelem(pkas) && pkas[n] != nil && strcmp(pkas[n]->name, alg) != 0; ++n) ;
-			if (n >= nelem(pkas) || pkas[n] == nil) {
-				add_byte(p2, SSH_MSG_USERAUTH_FAILURE);
-				add_string(p2, "password,publickey");
-				add_byte(p2, 0);
+			q = get_block_alloc(p, q, &blob, &nblob);
+			if (q == nil) {
+				add_userauth_failure(p2);
 				retval = -1;
 			}
 			else {
-				add_byte(p2, SSH_MSG_USERAUTH_PK_OK);
-				add_string(p2, alg);
-				add_block(p2, blob, nblob);
+				for (n = 0; n < nelem(pkas) && pkas[n] != nil && strcmp(pkas[n]->name, alg) != 0; ++n) ;
+				if (n >= nelem(pkas) || pkas[n] == nil)
+					add_userauth_failure(p2);
+				else {
+					add_byte(p2, SSH_MSG_USERAUTH_PK_OK);
+					add_string(p2, alg);
+					add_block(p2, blob, nblob);
+				}
 				retval = -1;
 			}
 		}
 		else {
 			q = get_string(p, q+1, alg, 128, nil);
-			q = get_string(p, q, blob, 512, &nblob);
-			get_string(p, q, sig, 512, &nsig);
+			q = get_block_alloc(p, q, &blob, &nblob);
+			if (q != nil)
+				q = get_block_alloc(p, q, &sig, &nsig);
 
-			for (n = 0; n < nelem(pkas) && pkas[n] != nil && strcmp(pkas[n]->name, alg) != 0; ++n) ;
-			if (n >= nelem(pkas) || pkas[n] == nil) {
-				add_byte(p2, SSH_MSG_USERAUTH_FAILURE);
-				add_string(p2, "password,publickey");
-				add_byte(p2, 0);
+			for (n = 0; q != nil && n < nelem(pkas) && pkas[n] != nil && strcmp(pkas[n]->name, alg) != 0; ++n) ;
+			if (q == nil || n >= nelem(pkas) || pkas[n] == nil) {
+				add_userauth_failure(p2);
 				retval = -1;
 			}
 			else {
-				add_block(p2, c->sessid, SHA1dlen);
+				add_block(p2, c->sessid, c->sessid_len);
 				add_byte(p2, SSH_MSG_USERAUTH_REQUEST);
 				add_string(p2, user);
 				add_string(p2, service);
@@ -2542,7 +2628,7 @@ auth_req(Packet *p, Conn *c)
 				add_byte(p2, 1);
 				add_string(p2, alg);
 				add_block(p2, blob, nblob);
-				if (pkas[n]->verify(c, p2->payload, p2->rlength - 1, user, sig, nsig)) {
+				if (pkas[n]->verify(c, p2->payload, p2->rlength - 1, user, sig, nsig, blob, nblob)) {
 					if (c->cap != nil)
 						free(c->cap);
 					c->cap = mkcap(me, user);
@@ -2692,7 +2778,7 @@ client_auth(Conn *c, Ioproc *io)
 		add_block(p2, p3->payload, p3->rlength-1);
 
 		p4 = new_packet(c);
-		add_block(p4, c->sessid, SHA1dlen);
+		add_block(p4, c->sessid, c->sessid_len);
 		add_byte(p4, SSH_MSG_USERAUTH_REQUEST);
 		add_string(p4, c->user);
 		add_string(p4, c->service);
@@ -2705,7 +2791,7 @@ client_auth(Conn *c, Ioproc *io)
 		free(p3);
 
 		for (i = 0; pkas[i] && strcmp("ssh-rsa", pkas[i]->name); ++i) ;
-		if ((p3 = pkas[i]->sign(c, p4->payload, p4->rlength-1)) == nil) {
+		if ((p3 = pkas[i]->sign(c, pkas[i], p4->payload, p4->rlength-1)) == nil) {
 			free(p4);
 			free(p2);
 			return -1;

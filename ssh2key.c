@@ -10,6 +10,7 @@
 #include "sshtun.h"
 
 Cipher *cryptos[1];
+MAC *macs[1];
 int debug;
 
 void
