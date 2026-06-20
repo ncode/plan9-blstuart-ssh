@@ -1,0 +1,33 @@
+#!/usr/bin/expect -f
+set timeout 120
+spawn virsh console facts-plan9
+expect "Escape character"
+send "\r"
+expect {
+  -exact {user[glenda]:} { send "\r"; exp_continue }
+  -re {(^|\r|\n)(term)?% } {}
+}
+proc rc {cmd} {
+  send -- "$cmd\r"
+  expect {
+    -re {(^|\r|\n)(term)?% } {}
+    timeout { puts "timeout running: $cmd"; exit 1 }
+  }
+}
+rc "bind -b '#I' /net"
+rc "ip/ipconfig ether /net/ether0"
+rc "slay p9sshd | rc"
+rc "slay sshtun | rc"
+rc "slay listen1 | rc"
+rc "slay sshsession | rc"
+rc "cd /usr/glenda"
+rc "if(! test -e rsakey) auth/rsagen -b 2048 >rsakey"
+rc "chmod 600 rsakey"
+rc "if(test -e /usr/glenda/lib/facts_lab_rsa.p9key) cat /usr/glenda/lib/facts_lab_rsa.p9key >/mnt/factotum/ctl"
+rc "cputype=amd64 objtype=amd64 user=glenda sshtun -s sshtun >/tmp/sshtun.log >\[2=1] &"
+rc "sleep 1"
+rc "mount -b /srv/sshtun /net"
+rc "cputype=amd64 objtype=amd64 user=glenda aux/listen1 -t ssh!*!22 aux/sshsession -t >/tmp/sshsession-22.log >\[2=1] &"
+send "\035"
+expect eof
+
